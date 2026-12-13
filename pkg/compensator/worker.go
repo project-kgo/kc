@@ -44,8 +44,16 @@ func (c *Compensator) scan() {
 		// 领取不随 Close 取消：语句可能已在服务端提交，此时丢弃结果会让任务空等租约到期并白耗
 		// 一次执行次数。关闭期间领到的任务交给 worker，由它归还且不消耗次数。
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), c.config.OperationTimeout)
+		observer, _ := c.config.Metrics.(ClaimMetrics)
+		var started time.Time
+		if observer != nil {
+			started = time.Now()
+		}
 		tasks, err := c.store.claim(ctx, free, newToken(), reg.types)
 		cancel()
+		if observer != nil {
+			observer.Claimed(len(tasks), time.Since(started), err)
+		}
 		if err != nil {
 			c.unreserve(free)
 			if c.ctx.Err() == nil {
@@ -90,7 +98,7 @@ func (c *Compensator) unreserve(count int) {
 
 // runnable 过滤掉领取时因预算耗尽被标记为 failed 的任务，并为它们记录日志和指标。
 func (c *Compensator) runnable(tasks []claimed) []claimed {
-	result := tasks[:0:0]
+	result := tasks[:0]
 	for _, t := range tasks {
 		if !t.exhausted {
 			result = append(result, t)
@@ -196,17 +204,23 @@ func (c *Compensator) backoff(attempt int) time.Duration {
 
 func (c *Compensator) cleanupLoop() {
 	defer c.background.Done()
-	ticker := time.NewTicker(c.config.CleanupInterval)
-	defer ticker.Stop()
+	timer := time.NewTimer(c.config.CleanupInterval)
+	defer timer.Stop()
 	for {
 		select {
 		case <-c.ctx.Done():
 			return
-		case <-ticker.C:
-			c.cleanupStatus(StatusSucceeded, c.config.CleanupAfter)
-			if c.config.FailedRetention > 0 {
-				c.cleanupStatus(StatusFailed, c.config.FailedRetention)
-			}
+		case <-timer.C:
+		}
+		// 两类终态都获得清理机会。满轮后短暂停顿再追赶，避免长时间占用连接。
+		more := c.cleanupStatus(StatusSucceeded, c.config.CleanupAfter)
+		if c.config.FailedRetention > 0 && c.cleanupStatus(StatusFailed, c.config.FailedRetention) {
+			more = true
+		}
+		if more {
+			timer.Reset(c.config.CleanupCatchUpInterval)
+		} else {
+			timer.Reset(c.config.CleanupInterval)
 		}
 	}
 }
@@ -215,25 +229,27 @@ func (c *Compensator) cleanupLoop() {
 const maxCleanupRounds = 100
 
 // cleanupStatus 分批删除超过保留期的终态记录。各节点并发清理时跳过彼此锁定的行。
-func (c *Compensator) cleanupStatus(status Status, olderThan time.Duration) {
+// 返回 true 表示连续删满整轮，仍可能有积压。
+func (c *Compensator) cleanupStatus(status Status, olderThan time.Duration) bool {
 	for range maxCleanupRounds {
 		if c.ctx.Err() != nil {
-			return
+			return false
 		}
 		ctx, cancel := context.WithTimeout(c.ctx, c.config.OperationTimeout)
-		deleted, err := c.store.cleanup(ctx, status, olderThan, c.config.CleanupBatchSize)
+		deleted, err := c.store.cleanup(ctx, status, olderThan)
 		cancel()
 		if err != nil {
 			if c.ctx.Err() == nil {
 				c.config.Logger.Error("compensator cleanup failed", "status", status, "error", err)
 			}
-			return
+			return false
 		}
 		if deleted > 0 {
 			c.config.Metrics.Cleaned(status, deleted)
 		}
 		if deleted < int64(c.config.CleanupBatchSize) {
-			return
+			return false
 		}
 	}
+	return true
 }

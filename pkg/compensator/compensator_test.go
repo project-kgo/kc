@@ -6,9 +6,11 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,11 +24,27 @@ func TestResolveConfigDefaults(t *testing.T) {
 	}
 	if c.WorkerCount != 8 || c.BatchSize != 16 || c.ScanInterval != time.Second || c.retries != 10 ||
 		c.HandlerTimeout != 30*time.Second || c.LeaseDuration != 40*time.Second || c.CleanupAfter != 5*time.Minute ||
-		c.CleanupBatchSize != 1000 || c.OperationTimeout != 5*time.Second || c.Logger == nil {
+		c.CleanupBatchSize != 1000 || c.OperationTimeout != 5*time.Second || c.Logger == nil ||
+		!c.deleteOnSuccess || c.CleanupCatchUpInterval != time.Second || c.FailedRetention != 0 {
 		t.Fatalf("unexpected defaults: %+v", c)
 	}
 	if c, err = resolveConfig(Config{TableSuffix: "x", MaxRetries: -1}); err != nil || c.retries != 0 {
 		t.Fatalf("MaxRetries=-1 should disable retries: %v %d", err, c.retries)
+	}
+	c = testConfig(t, Config{OperationTimeout: 12 * time.Second, CleanupInterval: 100 * time.Millisecond})
+	if c.LeaseDuration != 54*time.Second || c.CleanupCatchUpInterval != c.CleanupInterval {
+		t.Fatalf("lease or catch-up interval: %+v", c)
+	}
+}
+
+func TestDeleteOnSuccessOverride(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		setting := new(enabled)
+		cfg := testConfig(t, Config{DeleteOnSuccess: setting})
+		*setting = !enabled
+		if cfg.deleteOnSuccess != enabled {
+			t.Fatalf("DeleteOnSuccess = %t, want %t", cfg.deleteOnSuccess, enabled)
+		}
 	}
 }
 
@@ -42,9 +60,32 @@ func TestResolveConfigRejectsInvalid(t *testing.T) {
 		"backoff max < min":   {TableSuffix: "x", RetryBackoffMin: time.Minute, RetryBackoffMax: time.Second},
 		"retries < -1":        {TableSuffix: "x", MaxRetries: -2},
 		"negative failed ret": {TableSuffix: "x", FailedRetention: -1},
+		"short failed ret":    {TableSuffix: "x", FailedRetention: time.Microsecond},
+		"negative catch-up":   {TableSuffix: "x", CleanupCatchUpInterval: -time.Second},
+		"lease truncated":     {TableSuffix: "x", HandlerTimeout: time.Second, LeaseDuration: time.Second + time.Nanosecond},
 	} {
 		if _, err := resolveConfig(c); !errors.Is(err, ErrInvalidConfig) {
 			t.Errorf("%s: expected ErrInvalidConfig, got %v", name, err)
+		}
+	}
+}
+
+func TestPostgresTextValidation(t *testing.T) {
+	c := &Compensator{}
+	handler := func(context.Context, *Task) error { return nil }
+	if err := c.Register("t", handler); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"bad\x00text", "bad\xfftext"} {
+		if err := c.Register(value, handler); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("invalid handler type %q: %v", value, err)
+		}
+		if _, err := c.prepare(Task{Type: "t", Payload: value}); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("invalid payload %q: %v", value, err)
+		}
+		msg := errorText(errors.New(value + strings.Repeat("错", 2048)))
+		if !validText(msg) || !strings.HasPrefix(msg, "bad�text") || len(msg) > 2048 {
+			t.Fatalf("invalid error text: %q", msg)
 		}
 	}
 }
@@ -204,7 +245,7 @@ func (f *fakeStorage) get(_ context.Context, id uuid.UUID) (Record, error) {
 }
 
 func (f *fakeStorage) retry(context.Context, uuid.UUID) error { return nil }
-func (f *fakeStorage) cleanup(context.Context, Status, time.Duration, int) (int64, error) {
+func (f *fakeStorage) cleanup(context.Context, Status, time.Duration) (int64, error) {
 	return 0, nil
 }
 func (f *fakeStorage) stats(context.Context) (Stats, error) {
@@ -227,6 +268,8 @@ func (f *fakeStorage) count(status Status) int {
 type recordingMetrics struct {
 	mu       sync.Mutex
 	executed map[Status]int
+	claimed  atomic.Int64
+	empty    atomic.Int64
 }
 
 func (m *recordingMetrics) Executed(e ExecEvent) {
@@ -238,6 +281,15 @@ func (m *recordingMetrics) Executed(e ExecEvent) {
 	m.executed[e.Status]++
 }
 func (m *recordingMetrics) Cleaned(Status, int64) {}
+
+func (m *recordingMetrics) Claimed(rows int, _ time.Duration, err error) {
+	if err == nil {
+		m.claimed.Add(int64(rows))
+		if rows == 0 {
+			m.empty.Add(1)
+		}
+	}
+}
 
 func (m *recordingMetrics) count(status Status) int {
 	m.mu.Lock()
@@ -294,6 +346,7 @@ func TestBackgroundRespectsWorkerCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, 10*time.Second, func() bool { return store.count(StatusSucceeded) == 200 })
+	waitFor(t, time.Second, func() bool { return metrics.empty.Load() > 0 })
 	if err = c.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -305,6 +358,9 @@ func TestBackgroundRespectsWorkerCount(t *testing.T) {
 	}
 	if metrics.count(StatusPending) != 200 || metrics.count(StatusSucceeded) != 200 {
 		t.Fatalf("unexpected metrics: %+v", metrics.executed)
+	}
+	if got := metrics.claimed.Load(); got != 400 {
+		t.Fatalf("expected 200 initial claims and 200 retries, got %d", got)
 	}
 }
 
@@ -411,12 +467,59 @@ func TestRunnableReportsExhausted(t *testing.T) {
 	metrics := &recordingMetrics{}
 	c := &Compensator{config: testConfig(t, Config{Metrics: metrics})}
 	tasks := []claimed{{Task: Task{ID: uuid.New()}}, {Task: Task{ID: uuid.New()}, exhausted: true}}
-	if got := c.runnable(tasks); len(got) != 1 || got[0].ID != tasks[0].ID {
+	if got := c.runnable(tasks); len(got) != 1 || &got[0] != &tasks[0] {
 		t.Fatalf("runnable = %+v", got)
 	}
 	if metrics.count(StatusFailed) != 1 {
 		t.Fatal("exhausted task must be reported")
 	}
+}
+
+type cleanupStore struct {
+	*fakeStorage
+	successCalls, failedCalls atomic.Int64
+}
+
+func (s *cleanupStore) cleanup(_ context.Context, status Status, _ time.Duration) (int64, error) {
+	if status == StatusFailed {
+		s.failedCalls.Add(1)
+		return 0, nil
+	}
+	if s.successCalls.Add(1) <= maxCleanupRounds {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+func TestCleanupCatchUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &cleanupStore{fakeStorage: newFakeStorage()}
+		cfg := testConfig(t, Config{CleanupBatchSize: 1, FailedRetention: time.Hour,
+			CleanupInterval: time.Minute, CleanupCatchUpInterval: 2 * time.Second})
+		c, err := start(context.Background(), nil, store, cfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		// 第一轮满批仍要检查失败任务，休息后追赶，清空后恢复普通周期。
+		synctest.Wait()
+		for _, step := range []struct {
+			wait            time.Duration
+			success, failed int64
+		}{
+			{time.Minute, maxCleanupRounds, 1},
+			{time.Second, maxCleanupRounds, 1},
+			{time.Second, maxCleanupRounds + 1, 2},
+			{59 * time.Second, maxCleanupRounds + 1, 2},
+			{time.Second, maxCleanupRounds + 2, 3},
+		} {
+			time.Sleep(step.wait)
+			synctest.Wait()
+			if ok, failed := store.successCalls.Load(), store.failedCalls.Load(); ok != step.success || failed != step.failed {
+				t.Fatalf("step %+v: success=%d failed=%d", step, ok, failed)
+			}
+		}
+	})
 }
 
 // 指定 RunAt 的任务在到期前不会被领取，到点后由扫描正常执行。

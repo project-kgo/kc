@@ -23,6 +23,12 @@ type Metrics interface {
 	Cleaned(status Status, rows int64)
 }
 
+// ClaimMetrics 是 Metrics 实现可选的扩展，用于观察空扫比例、领取批量和数据库耗时。
+// rows 包括领取时发现已耗尽预算的任务。该方法同样不能阻塞。
+type ClaimMetrics interface {
+	Claimed(rows int, duration time.Duration, err error)
+}
+
 type noopMetrics struct{}
 
 func (noopMetrics) Executed(ExecEvent)    {}
@@ -35,6 +41,9 @@ type Stats struct {
 	Failed  int64
 	// OldestDue 是最早到期的待执行任务的计划时间，没有积压时为零值。
 	OldestDue time.Time
+	// 最早的成功和失败时间，无对应记录时为零值。结合保留期可监控清理滞后。
+	OldestSucceededAt time.Time
+	OldestFailedAt    time.Time
 }
 
 // Stats 统计全表的待执行、执行中和失败任务数。查询走部分索引，

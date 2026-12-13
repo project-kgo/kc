@@ -54,6 +54,16 @@ func (s *pgStorage) ensureSchema(ctx context.Context) error {
 	if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "compensator:"+schema+"."+s.taskName); err != nil {
 		return err
 	}
+	// 即使索引已经存在，CREATE INDEX IF NOT EXISTS 也会申请与业务写入冲突的表锁。
+	// 在 advisory lock 内检查，滚动发布时只对确实缺失的对象执行 DDL。
+	var exists [3]bool
+	qualified := quoteIdent(schema) + "."
+	if err = tx.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL,
+  to_regclass($2) IS NOT NULL, to_regclass($3) IS NOT NULL`, s.tasks,
+		qualified+quoteIdent(s.taskName+"_due_idx"), qualified+quoteIdent(s.taskName+"_done_idx")).
+		Scan(&exists[0], &exists[1], &exists[2]); err != nil {
+		return err
+	}
 	statements := []string{
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
   id uuid PRIMARY KEY,
@@ -70,14 +80,17 @@ func (s *pgStorage) ensureSchema(ctx context.Context) error {
   updated_at timestamptz NOT NULL,
   completed_at timestamptz
 ) WITH (%s)`, s.tasks, taskTableOptions),
-		// 待执行索引只覆盖未完成任务，执行完成的任务移出索引，领取扫描始终很小。
+		// 待执行索引只覆盖未完成任务，执行完成的任务移出索引，远期任务仍占用索引空间。
 		fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (next_run_at) WHERE status < 2",
 			quoteIdent(s.taskName+"_due_idx"), s.tasks),
 		// 清理索引只覆盖终态任务。
 		fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (status, completed_at) WHERE status >= 2",
 			quoteIdent(s.taskName+"_done_idx"), s.tasks),
 	}
-	for _, statement := range statements {
+	for i, statement := range statements {
+		if exists[i] {
+			continue
+		}
 		if _, err = tx.ExecContext(ctx, statement); err != nil {
 			return err
 		}
@@ -85,13 +98,28 @@ func (s *pgStorage) ensureSchema(ctx context.Context) error {
 	if err = validateColumns(ctx, tx, schema, s.taskName, taskColumns); err != nil {
 		return err
 	}
-	var indexes int
-	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM pg_indexes WHERE schemaname = $1 AND tablename = $2 AND indexname = ANY($3::text[])",
-		schema, s.taskName, []string{s.taskName + "_due_idx", s.taskName + "_done_idx"}).Scan(&indexes); err != nil {
+	// 同名索引可能定义不匹配，或者是并发建索引中断后留下的无效索引。
+	var primary, due, done bool
+	if err = tx.QueryRowContext(ctx, `WITH indexes AS (
+  SELECT c.relname, i.indisprimary, i.indnkeyatts, a.attname AS first_key, b.attname AS second_key,
+    translate(pg_get_expr(i.indpred, i.indrelid, true), ' ()"', '') AS predicate
+  FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+  JOIN pg_am am ON am.oid = c.relam
+  JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+  LEFT JOIN pg_attribute b ON b.attrelid = i.indrelid AND b.attnum = i.indkey[1]
+  WHERE i.indrelid = $1::regclass AND i.indisvalid AND i.indisready AND am.amname = 'btree'
+)
+SELECT count(*) FILTER (WHERE indisprimary AND indnkeyatts = 1 AND first_key = 'id') = 1,
+  count(*) FILTER (WHERE relname = $2 AND indnkeyatts = 1 AND first_key = 'next_run_at'
+    AND predicate IN ('status<2', 'status<2::smallint')) = 1,
+  count(*) FILTER (WHERE relname = $3 AND indnkeyatts = 2 AND first_key = 'status' AND second_key = 'completed_at'
+    AND predicate IN ('status>=2', 'status>=2::smallint')) = 1
+FROM indexes`, s.tasks, s.taskName+"_due_idx", s.taskName+"_done_idx").Scan(&primary, &due, &done); err != nil {
 		return err
 	}
-	if indexes != 2 {
-		return fmt.Errorf("%w: table %s is missing required indexes", ErrInvalidConfig, s.taskName)
+	if !primary || !due || !done {
+		return fmt.Errorf("%w: table %s required indexes missing or incompatible (primary=%t, due=%t, done=%t)",
+			ErrInvalidConfig, s.taskName, primary, due, done)
 	}
 	return tx.Commit()
 }

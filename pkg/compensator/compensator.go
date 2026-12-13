@@ -191,6 +191,9 @@ func (c *Compensator) prepare(task Task) (Task, error) {
 	if c.handlers.Load().get(task.Type) == nil {
 		return Task{}, fmt.Errorf("%w: %q", ErrNoHandler, task.Type)
 	}
+	if !validText(task.Payload) {
+		return Task{}, fmt.Errorf("%w: payload must be UTF-8 without NUL", ErrInvalidArgument)
+	}
 	if task.Attempt != 0 {
 		return Task{}, fmt.Errorf("%w: new task must not set attempt", ErrInvalidArgument)
 	}
@@ -271,11 +274,11 @@ func (t *Tx) close() ([]Task, error) {
 	return t.tasks, t.err
 }
 
-// Transaction 在一个事务中执行业务回调，并在同一事务内写入登记的任务。提交后唤醒本节点
-// 扫描：有空闲 worker 时任务立即被领取执行，否则由任一节点在 ScanInterval 内领取。
+// Transaction 在一个事务中执行业务回调，并在同一事务内写入登记的任务。提交后有立即可执行
+// 的任务时唤醒本节点扫描；没有空闲 worker 时由后续扫描领取。
 // 登记的任务可设置 Task.RunAt 指定首次执行时间，未到期前不会被领取。
 //
-// 返回的 error 表示业务失败、登记失败或提交失败，此时没有任何任务生效。
+// 业务或登记失败时事务回滚。提交报错时结果可能未知，重试前应按业务幂等键核对。
 func (c *Compensator) Transaction(ctx context.Context, fn func(tx *Tx) error) error {
 	done, err := c.begin(ctx)
 	if err != nil {
@@ -308,14 +311,21 @@ func (c *Compensator) Transaction(ctx context.Context, fn func(tx *Tx) error) er
 	if err = sqlTx.Commit(); err != nil {
 		return fmt.Errorf("compensator: commit transaction (outcome may be uncertain): %w", err)
 	}
-	if len(tasks) > 0 {
-		c.notify()
+	if len(tasks) > 0 && !c.config.DisableWorker {
+		// 本机时间只用于跳过纯远期任务的空唤醒，是否到期仍由数据库判断。
+		now := time.Now()
+		for _, task := range tasks {
+			if task.RunAt.IsZero() || !task.RunAt.After(now) {
+				c.notify()
+				break
+			}
+		}
 	}
 	return nil
 }
 
-// AddTx 把任务写入调用方已有的事务并返回任务 ID。提交后任务由任一节点在 ScanInterval
-// 内领取执行；设置 Task.RunAt 可指定首次执行时间，Task.MaxRetryDuration 可限制重试总时长。
+// AddTx 把任务写入调用方已有的事务并返回任务 ID。提交后任务由任一节点周期扫描领取。
+// 设置 Task.RunAt 可指定首次执行时间，Task.MaxRetryDuration 可限制重试总时长。
 // tx 必须属于创建组件时使用的同一数据库。
 func (c *Compensator) AddTx(ctx context.Context, tx *sqlx.Tx, task Task) (uuid.UUID, error) {
 	done, err := c.begin(ctx)
@@ -335,7 +345,37 @@ func (c *Compensator) AddTx(ctx context.Context, tx *sqlx.Tx, task Task) (uuid.U
 	return task.ID, nil
 }
 
+// AddBatchTx 把一批任务用一条 INSERT 写入已有业务事务，按输入顺序返回 ID。
+// 不修改输入，不提交事务，也不唤醒扫描。空批次不写库，任一任务无效时整批不写入。
+// tx 与 AddTx 一样，必须属于创建组件时使用的同一数据库。
+func (c *Compensator) AddBatchTx(ctx context.Context, tx *sqlx.Tx, tasks []Task) ([]uuid.UUID, error) {
+	done, err := c.begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	if tx == nil {
+		return nil, fmt.Errorf("%w: transaction is nil", ErrInvalidArgument)
+	}
+	if len(tasks) == 0 {
+		return nil, nil
+	}
+	// 复用 Tx.Add 的校验及批内去重，避免参数错误让调用方的事务进入失败状态。
+	batch := Tx{c: c, tx: tx, tasks: make([]Task, 0, len(tasks)), ids: make(map[uuid.UUID]struct{}, len(tasks))}
+	ids := make([]uuid.UUID, len(tasks))
+	for i, task := range tasks {
+		if ids[i], err = batch.Add(ctx, task); err != nil {
+			return nil, fmt.Errorf("compensator: task[%d]: %w", i, err)
+		}
+	}
+	if err = c.store.insert(ctx, tx, batch.tasks); err != nil {
+		return nil, fmt.Errorf("compensator: insert tasks: %w", err)
+	}
+	return ids, nil
+}
+
 // Get 查询任务当前状态，状态是观察时刻的快照。
+// 默认成功即删，ErrNotFound 也可能表示任务已完成并删除。
 func (c *Compensator) Get(ctx context.Context, id uuid.UUID) (Record, error) {
 	done, err := c.begin(ctx)
 	if err != nil {

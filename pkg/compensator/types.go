@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -131,13 +132,19 @@ type Config struct {
 	RetryBackoffMax time.Duration
 	// HandlerTimeout 是回调 context 的超时，默认 30 秒。
 	HandlerTimeout time.Duration
-	// LeaseDuration 是 running 任务被其它节点接管前的期限，默认 HandlerTimeout+10 秒。
+	// LeaseDuration 是 running 任务被其它节点接管前的期限，默认在 HandlerTimeout
+	// 之外预留两次 OperationTimeout，余量至少 10 秒。
 	LeaseDuration time.Duration
 
-	// CleanupAfter 是成功记录的保留时长，默认 5 分钟。
+	// DeleteOnSuccess 默认开启，成功后按租约直接删除，Get 将返回 ErrNotFound。
+	// 需要查询成功记录或依赖短期主键去重时，显式设置为 new(false)。
+	DeleteOnSuccess *bool
+	// CleanupAfter 是已保留的成功记录的清理期限，默认 5 分钟。
 	CleanupAfter time.Duration
 	// CleanupInterval 是清理检查间隔，默认 30 秒。
 	CleanupInterval time.Duration
+	// CleanupCatchUpInterval 是连续删满 100 批后的休息时间，默认 1 秒，最长为 CleanupInterval。
+	CleanupCatchUpInterval time.Duration
 	// CleanupBatchSize 是每批删除的行数，默认 1000。
 	CleanupBatchSize int
 	// FailedRetention 大于 0 时清理失败超过该时长的记录；默认 0 表示保留。
@@ -155,7 +162,8 @@ type Config struct {
 
 type resolvedConfig struct {
 	Config
-	retries int
+	retries         int
+	deleteOnSuccess bool
 }
 
 var (
@@ -185,16 +193,13 @@ func resolveConfig(c Config) (resolvedConfig, error) {
 	if c.HandlerTimeout == 0 {
 		c.HandlerTimeout = 30 * time.Second
 	}
-	if c.LeaseDuration == 0 {
-		c.LeaseDuration = c.HandlerTimeout + 10*time.Second
-	}
 	for _, d := range []struct {
 		p   *time.Duration
 		def time.Duration
 	}{
 		{&c.ScanInterval, time.Second}, {&c.RetryBackoffMin, time.Second}, {&c.RetryBackoffMax, 5 * time.Minute},
 		{&c.CleanupAfter, 5 * time.Minute}, {&c.CleanupInterval, 30 * time.Second}, {&c.OperationTimeout, 5 * time.Second},
-		{&c.HandlerTimeout, 0}, {&c.LeaseDuration, 0},
+		{&c.HandlerTimeout, 0}, {&c.CleanupCatchUpInterval, time.Second},
 	} {
 		if *d.p == 0 {
 			*d.p = d.def
@@ -203,10 +208,17 @@ func resolveConfig(c Config) (resolvedConfig, error) {
 			return resolvedConfig{}, fmt.Errorf("%w: durations must be at least 1ms", ErrInvalidConfig)
 		}
 	}
-	if c.FailedRetention < 0 {
-		return resolvedConfig{}, fmt.Errorf("%w: negative failed retention", ErrInvalidConfig)
+	c.CleanupCatchUpInterval = min(c.CleanupInterval, c.CleanupCatchUpInterval)
+	if c.FailedRetention != 0 && c.FailedRetention < time.Millisecond {
+		return resolvedConfig{}, fmt.Errorf("%w: failed retention must be 0 or at least 1ms", ErrInvalidConfig)
 	}
-	if c.LeaseDuration <= c.HandlerTimeout {
+	if c.LeaseDuration == 0 {
+		if c.OperationTimeout > math.MaxInt64/2 {
+			return resolvedConfig{}, fmt.Errorf("%w: operation timeout too large for default lease", ErrInvalidConfig)
+		}
+		c.LeaseDuration = c.HandlerTimeout + max(10*time.Second, 2*c.OperationTimeout)
+	}
+	if c.LeaseDuration.Milliseconds() <= c.HandlerTimeout.Milliseconds() {
 		return resolvedConfig{}, fmt.Errorf("%w: lease duration must exceed handler timeout", ErrInvalidConfig)
 	}
 	if c.RetryBackoffMax < c.RetryBackoffMin {
@@ -227,12 +239,20 @@ func resolveConfig(c Config) (resolvedConfig, error) {
 	if c.Logger == nil {
 		c.Logger = slog.Default()
 	}
-	return resolvedConfig{Config: c, retries: retries}, nil
+	// 初始化时固定配置，后台执行不再读取调用方持有的指针。
+	return resolvedConfig{
+		Config: c, retries: retries,
+		deleteOnSuccess: c.DeleteOnSuccess == nil || *c.DeleteOnSuccess,
+	}, nil
+}
+
+func validText(value string) bool {
+	return !strings.Contains(value, "\x00") && utf8.ValidString(value)
 }
 
 func validateType(value string) error {
-	if !utf8.ValidString(value) || strings.TrimSpace(value) == "" || len(value) > 255 {
-		return fmt.Errorf("%w: task type must be 1-255 bytes of UTF-8", ErrInvalidArgument)
+	if len(value) > 255 || !validText(value) || strings.TrimSpace(value) == "" {
+		return fmt.Errorf("%w: task type must be 1-255 bytes of UTF-8 without NUL", ErrInvalidArgument)
 	}
 	return nil
 }

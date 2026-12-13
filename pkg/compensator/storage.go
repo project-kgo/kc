@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jmoiron/sqlx"
 )
 
@@ -33,7 +34,7 @@ type storage interface {
 	abandon(ctx context.Context, c claimed) error
 	get(ctx context.Context, id uuid.UUID) (Record, error)
 	retry(ctx context.Context, id uuid.UUID) error
-	cleanup(ctx context.Context, status Status, olderThan time.Duration, limit int) (int64, error)
+	cleanup(ctx context.Context, status Status, olderThan time.Duration) (int64, error)
 	stats(ctx context.Context) (Stats, error)
 }
 
@@ -44,7 +45,12 @@ type pgStorage struct {
 	tasks    string // 已带 schema 并加引号的完整表名
 
 	insertSQL, claimSQL, finishSQL string
+	deleteSQL, cleanupSQL          string
 }
+
+// 队列从空闲转为积压时，统计信息可能仍认为 due_idx 为空。保留状态校验，
+// 避免优化器从 status = 1 推导出部分索引条件，按 ID 写回时误扫整个 due_idx。
+const leaseWhere = ` WHERE id = $1::text::uuid AND status IS NOT DISTINCT FROM 1::smallint AND lease_token = $2`
 
 func newPGStorage(db *sqlx.DB, c resolvedConfig) (*pgStorage, error) {
 	if db == nil {
@@ -99,8 +105,12 @@ RETURNING t.id, t.task_type, t.payload, t.attempts, t.status,
     WHEN max_retry_duration_ms <= 0 OR first_run_at IS NULL THEN now() + $5::bigint * interval '1 millisecond'
     ELSE LEAST(now() + $5::bigint * interval '1 millisecond',
       first_run_at + max_retry_duration_ms * interval '1 millisecond') END,
-  completed_at = CASE WHEN $3::int2 >= 2 THEN now() END
-WHERE id = $1::text::uuid AND status = 1 AND lease_token = $2`
+  completed_at = CASE WHEN $3::int2 >= 2 THEN now() END` + leaseWhere
+	s.deleteSQL = "DELETE FROM " + s.tasks + leaseWhere
+	// 通用计划也能识别部分索引条件和批次上限。仅拼接已校验的配置整数。
+	s.cleanupSQL = "DELETE FROM " + s.tasks + " WHERE id IN (SELECT id FROM " + s.tasks +
+		` WHERE status >= 2 AND status = $1::int2 AND completed_at < now() - $2::bigint * interval '1 millisecond'
+  ORDER BY completed_at LIMIT ` + strconv.Itoa(s.config.CleanupBatchSize) + ` FOR UPDATE SKIP LOCKED)`
 }
 
 // insert 在业务事务内写入待执行任务。RunAt 为零时以数据库时钟取 now()，
@@ -121,8 +131,13 @@ func (s *pgStorage) insert(ctx context.Context, tx *sqlx.Tx, tasks []Task) error
 }
 
 func (s *pgStorage) claim(ctx context.Context, limit int, token int64, types []string) ([]claimed, error) {
-	rows, err := s.db.QueryContext(ctx, s.claimSQL, limit, token, s.config.retries+1,
-		s.config.LeaseDuration.Milliseconds(), types)
+	// 成功即删时表会频繁清空。避免缓存空表生成的顺序扫描计划，在下次突发时反复全表扫描。
+	// 仅对该模式的领取和删除使用未命名语句，不改变业务连接的默认执行模式。
+	args := []any{pgx.QueryExecModeExec, limit, token, s.config.retries + 1, s.config.LeaseDuration.Milliseconds(), types}
+	if !s.config.deleteOnSuccess {
+		args = args[1:]
+	}
+	rows, err := s.db.QueryContext(ctx, s.claimSQL, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -138,6 +153,10 @@ func (s *pgStorage) claim(ctx context.Context, limit int, token int64, types []s
 		}
 		c.token = token
 		c.exhausted = Status(status) != StatusRunning
+		if result == nil {
+			// 空轮询不分配，大批次按需扩容。
+			result = make([]claimed, 0, min(limit, 32))
+		}
 		result = append(result, c)
 	}
 	return result, rows.Err()
@@ -145,8 +164,14 @@ func (s *pgStorage) claim(ctx context.Context, limit int, token int64, types []s
 
 // finish 按令牌落库执行结果；令牌不匹配说明租约已被接管，旧结果不会覆盖新状态。
 func (s *pgStorage) finish(ctx context.Context, c claimed, status Status, lastError string, delay time.Duration) error {
-	result, err := s.db.ExecContext(ctx, s.finishSQL, c.ID.String(), c.token, int16(status), lastError,
-		delay.Milliseconds())
+	var result sql.Result
+	var err error
+	if status == StatusSucceeded && s.config.deleteOnSuccess {
+		result, err = s.db.ExecContext(ctx, s.deleteSQL, pgx.QueryExecModeExec, c.ID.String(), c.token)
+	} else {
+		result, err = s.db.ExecContext(ctx, s.finishSQL, c.ID.String(), c.token, int16(status), lastError,
+			delay.Milliseconds())
+	}
 	if err != nil {
 		return err
 	}
@@ -161,7 +186,7 @@ func (s *pgStorage) finish(ctx context.Context, c claimed, status Status, lastEr
 // abandon 归还因组件关闭而中断的任务，不消耗执行次数。
 func (s *pgStorage) abandon(ctx context.Context, c claimed) error {
 	_, err := s.db.ExecContext(ctx, "UPDATE "+s.tasks+` SET status = 0, attempts = attempts - 1, lease_token = 0,
-  next_run_at = now(), updated_at = now() WHERE id = $1::text::uuid AND status = 1 AND lease_token = $2`, c.ID.String(), c.token)
+  next_run_at = now(), updated_at = now()`+leaseWhere, c.ID.String(), c.token)
 	return err
 }
 
@@ -207,10 +232,8 @@ func (s *pgStorage) retry(ctx context.Context, id uuid.UUID) error {
 // cleanup 删除超过保留期的终态记录，走 done_idx。候选行加 FOR UPDATE SKIP LOCKED：
 // 多个节点并发清理时互不阻塞；Retry 正在修改的行被跳过，已提交的修改会让该行
 // 按新版本重新判断条件，因此不会误删刚被重置为 pending 的任务。
-func (s *pgStorage) cleanup(ctx context.Context, status Status, olderThan time.Duration, limit int) (int64, error) {
-	result, err := s.db.ExecContext(ctx, "DELETE FROM "+s.tasks+" WHERE id IN (SELECT id FROM "+s.tasks+
-		` WHERE status = $1::int2 AND completed_at < now() - $2::bigint * interval '1 millisecond'
-  LIMIT $3 FOR UPDATE SKIP LOCKED)`, int16(status), olderThan.Milliseconds(), limit)
+func (s *pgStorage) cleanup(ctx context.Context, status Status, olderThan time.Duration) (int64, error) {
+	result, err := s.db.ExecContext(ctx, s.cleanupSQL, int16(status), olderThan.Milliseconds())
 	if err != nil {
 		return 0, err
 	}
@@ -220,14 +243,17 @@ func (s *pgStorage) cleanup(ctx context.Context, status Status, olderThan time.D
 // stats 用 due_idx 统计未完成任务，用 done_idx 统计失败任务。
 func (s *pgStorage) stats(ctx context.Context) (Stats, error) {
 	var (
-		st     Stats
-		oldest sql.NullTime
+		st                        Stats
+		oldest, succeeded, failed sql.NullTime
 	)
 	err := s.db.QueryRowContext(ctx, `SELECT
   count(*) FILTER (WHERE status = 0), count(*) FILTER (WHERE status = 1), min(next_run_at) FILTER (WHERE status = 0),
-  (SELECT count(*) FROM `+s.tasks+` WHERE status = 3)
-FROM `+s.tasks+` WHERE status < 2`).Scan(&st.Pending, &st.Running, &oldest, &st.Failed)
+  (SELECT count(*) FROM `+s.tasks+` WHERE status = 3),
+  (SELECT min(completed_at) FROM `+s.tasks+` WHERE status = 2),
+  (SELECT min(completed_at) FROM `+s.tasks+` WHERE status = 3)
+FROM `+s.tasks+` WHERE status < 2`).Scan(&st.Pending, &st.Running, &oldest, &st.Failed, &succeeded, &failed)
 	st.OldestDue = oldest.Time
+	st.OldestSucceededAt, st.OldestFailedAt = succeeded.Time, failed.Time
 	return st, err
 }
 
@@ -236,7 +262,8 @@ func errorText(err error) string {
 	if err == nil {
 		return ""
 	}
-	text := strings.ToValidUTF8(err.Error(), "�")
+	// PostgreSQL 的 text 不接受 NUL，避免回调错误导致结果无法落库。
+	text := strings.ReplaceAll(strings.ToValidUTF8(err.Error(), "�"), "\x00", "�")
 	if len(text) <= 2048 {
 		return text
 	}

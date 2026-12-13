@@ -45,7 +45,9 @@ func fastConfig(suffix string) Config {
 	}
 	return Config{
 		TableSuffix: suffix, WorkerCount: 4, ScanInterval: 50 * time.Millisecond,
-		HandlerTimeout: 2 * time.Second, LeaseDuration: 4 * time.Second,
+		// 多数集成用例通过 Get 或查询终态验证执行结果，需显式保留成功记录。
+		DeleteOnSuccess: new(false),
+		HandlerTimeout:  2 * time.Second, LeaseDuration: 4 * time.Second,
 		RetryBackoffMin: 20 * time.Millisecond, RetryBackoffMax: 50 * time.Millisecond,
 		OperationTimeout: 15 * time.Second, CleanupInterval: time.Hour, Logger: logger,
 	}
@@ -169,12 +171,136 @@ func TestPostgreSQLIntegrationSchema(t *testing.T) {
 			t.Fatalf("reloptions %q missing %q", options, want)
 		}
 	}
+	// 模拟滚动发布时业务事务仍持有写锁。已有索引不应再触发 CREATE INDEX 的 ShareLock。
+	writer := db.MustBegin()
+	defer writer.Rollback()
+	writer.MustExec("LOCK TABLE compensator_" + suffix + " IN ROW EXCLUSIVE MODE")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	other, err := New(ctx, db, cfg, handlers)
+	if err != nil {
+		t.Fatalf("initialize with active writer: %v", err)
+	}
+	other.Close()
+	if err = writer.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	// 同名但列或谓词不符时拒绝启动；缺失时依旧能自动创建。
+	table := "compensator_" + suffix
+	db.MustExec("DROP INDEX " + table + "_due_idx")
+	db.MustExec("CREATE INDEX " + table + "_due_idx ON " + table + " (next_run_at) WHERE status = 0")
+	if _, err = New(context.Background(), db, cfg, handlers); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("incompatible index should be rejected: %v", err)
+	}
+	db.MustExec("DROP INDEX " + table + "_due_idx")
+	mustNew(t, db, cfg, handlers)
 	// 已有表结构不兼容时拒绝启动。
 	if _, err := db.Exec(fmt.Sprintf("ALTER TABLE compensator_%s ALTER COLUMN payload TYPE varchar(10)", suffix)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := New(context.Background(), db, cfg, handlers); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("incompatible column should be rejected: %v", err)
+	}
+}
+
+func TestPostgreSQLIntegrationAddBatchTx(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	cfg := fastConfig(uniqueSuffix(t, db))
+	cfg.DisableWorker = true
+	c := mustNew(t, db, cfg, map[string]Handler{"t": func(context.Context, *Task) error { return nil }})
+	tx := db.MustBegin()
+	defer tx.Rollback()
+	runAt := time.Now().Add(time.Hour).Truncate(time.Microsecond)
+	tasks := []Task{{Type: "t", Payload: "first"}, {Type: "t", ID: uuid.New(), RunAt: runAt, MaxRetryDuration: time.Minute}}
+	for _, invalid := range [][]Task{{tasks[0], {Type: "unregistered"}}, {tasks[1], tasks[1]}} {
+		if _, err := c.AddBatchTx(ctx, tx, invalid); err == nil {
+			t.Fatal("invalid batch should fail before writing")
+		}
+	}
+	ids, err := c.AddBatchTx(ctx, tx, tasks)
+	if err != nil || len(ids) != 2 || ids[0] == uuid.Nil || ids[1] != tasks[1].ID || tasks[0].ID != uuid.Nil {
+		t.Fatalf("batch IDs: %v %v", ids, err)
+	}
+	if _, err = c.Get(ctx, ids[0]); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("uncommitted batch visible: %v", err)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if countRows(t, db, cfg.TableSuffix, "true") != 2 {
+		t.Fatal("unexpected batch size")
+	}
+	if r, err := c.Get(ctx, ids[1]); err != nil || !r.NextRunAt.Equal(runAt) || r.MaxRetryDuration != time.Minute {
+		t.Fatalf("scheduled record: %+v %v", r, err)
+	}
+	tx = db.MustBegin()
+	defer tx.Rollback()
+	if _, err = c.AddBatchTx(ctx, tx, tasks[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Rollback(); err != nil || countRows(t, db, cfg.TableSuffix, "true") != 2 {
+		t.Fatalf("rollback: %v", err)
+	}
+}
+
+func TestPostgreSQLIntegrationScheduledWake(t *testing.T) {
+	db := openTestDB(t)
+	cfg := fastConfig(uniqueSuffix(t, db))
+	cfg.DisableWorker = true
+	c := mustNew(t, db, cfg, map[string]Handler{"t": func(context.Context, *Task) error { return nil }})
+	// 此实例未启动后台协程，直接观察提交后是否向 wake 投递信号。
+	c.config.DisableWorker = false
+	future := Task{Type: "t", RunAt: time.Now().Add(time.Hour)}
+	addTasks(t, c, future, 2)
+	if len(c.wake) != 0 {
+		t.Fatal("future-only transaction should not wake the scanner")
+	}
+	ctx := context.Background()
+	if err := c.Transaction(ctx, func(tx *Tx) error {
+		if _, err := tx.Add(ctx, future); err != nil {
+			return err
+		}
+		_, err := tx.Add(ctx, Task{Type: "t"})
+		return err
+	}); err != nil || len(c.wake) != 1 {
+		t.Fatalf("mixed transaction must wake the scanner: %v", err)
+	}
+}
+
+func TestPostgreSQLIntegrationDeleteOnSuccess(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	cfg := Config{TableSuffix: uniqueSuffix(t, db), DisableWorker: true}
+	c := mustNew(t, db, cfg, map[string]Handler{"t": func(context.Context, *Task) error { return nil }})
+	id := addTasks(t, c, Task{Type: "t"}, 1)[0]
+	claim := func(token int64) claimed {
+		rows, err := c.store.claim(ctx, 1, token, []string{"t"})
+		if err != nil || len(rows) != 1 || rows[0].ID != id {
+			t.Fatalf("claim: %+v %v", rows, err)
+		}
+		return rows[0]
+	}
+	first := claim(10)
+	if err := c.store.finish(ctx, first, StatusFailed, errorText(errors.New("bad\x00text")), 0); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := c.Stats(ctx)
+	if err != nil || stats.Failed != 1 || stats.OldestFailedAt.IsZero() || !stats.OldestSucceededAt.IsZero() {
+		t.Fatalf("failure stats: %+v %v", stats, err)
+	}
+	if err = c.Retry(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	second := claim(11)
+	if err = c.store.finish(ctx, first, StatusSucceeded, "", 0); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale token: %v", err)
+	}
+	if err = c.store.finish(ctx, second, StatusSucceeded, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.Get(ctx, id); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("success must be deleted: %v", err)
 	}
 }
 
@@ -563,6 +689,7 @@ func TestPostgreSQLIntegrationCleanup(t *testing.T) {
 	suffix = uniqueSuffix(t, db)
 	cfg = fastConfig(suffix)
 	cfg.DisableWorker = true
+	cfg.CleanupBatchSize = 100
 	c = mustNew(t, db, cfg, handlers)
 	db.MustExec(fmt.Sprintf(`INSERT INTO compensator_%s (id, task_type, payload, status, attempts, next_run_at, created_at, updated_at, completed_at)
 SELECT gen_random_uuid(), 'ok', '1', 2, 1, now(), now(), now(), now() - interval '1 hour' FROM generate_series(1, 2000)`, suffix))
@@ -571,7 +698,7 @@ SELECT gen_random_uuid(), 'ok', '1', 2, 1, now(), now(), now(), now() - interval
 	for range 4 {
 		wg.Go(func() {
 			for {
-				n, err := c.store.cleanup(ctx, StatusSucceeded, time.Minute, 100)
+				n, err := c.store.cleanup(ctx, StatusSucceeded, time.Minute)
 				if err != nil {
 					t.Error(err)
 					return
@@ -597,6 +724,7 @@ func TestPostgreSQLIntegrationCleanupSkipsRetried(t *testing.T) {
 	ctx := context.Background()
 	cfg := fastConfig(suffix)
 	cfg.DisableWorker = true
+	cfg.CleanupBatchSize = 100
 	c := mustNew(t, db, cfg, map[string]Handler{"t": func(context.Context, *Task) error { return nil }})
 	id := uuid.Must(uuid.NewV7())
 	db.MustExec(fmt.Sprintf(`INSERT INTO compensator_%s (id, task_type, payload, status, attempts, next_run_at, created_at, updated_at, completed_at)
@@ -609,7 +737,7 @@ VALUES ($1, 't', '1', 3, 1, now(), now(), now(), now() - interval '1 hour')`, su
   next_run_at = now(), completed_at = NULL, updated_at = now() WHERE id = $1 AND status = 3`, suffix), id)
 	// 清理跳过被锁定的行，不等待 Retry 提交。
 	cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	deleted, err := c.store.cleanup(cleanupCtx, StatusFailed, time.Minute, 100)
+	deleted, err := c.store.cleanup(cleanupCtx, StatusFailed, time.Minute)
 	cancel()
 	if err != nil || deleted != 0 {
 		t.Fatalf("cleanup deleted %d rows: %v", deleted, err)
@@ -617,7 +745,7 @@ VALUES ($1, 't', '1', 3, 1, now(), now(), now(), now() - interval '1 hour')`, su
 	if err = retryTx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if deleted, err = c.store.cleanup(ctx, StatusFailed, time.Minute, 100); err != nil || deleted != 0 {
+	if deleted, err = c.store.cleanup(ctx, StatusFailed, time.Minute); err != nil || deleted != 0 {
 		t.Fatalf("cleanup after retry deleted %d rows: %v", deleted, err)
 	}
 	if r, err := c.Get(ctx, id); err != nil || r.Status != StatusPending {
@@ -665,31 +793,57 @@ func TestPostgreSQLIntegrationMultiNode(t *testing.T) {
 	executions.assertOnce(t, ids)
 }
 
+// 在统计信息仍然显示全是终态时，模拟突然入队。保留顺序扫描，用真实 SQL 检查两类计划。
+func TestPostgreSQLIntegrationHotPlans(t *testing.T) {
+	db := openTestDB(t)
+	cfg := fastConfig(uniqueSuffix(t, db))
+	cfg.DisableWorker = true
+	cfg.CleanupBatchSize = 100
+	c := mustNew(t, db, cfg, nil)
+	store := c.store.(*pgStorage)
+	table := store.taskName
+	tx := db.MustBegin()
+	defer tx.Rollback()
+	tx.MustExec(`INSERT INTO ` + store.tasks + ` (id, task_type, payload, status, attempts, next_run_at, created_at, updated_at, completed_at)
+SELECT gen_random_uuid(), 't', repeat('x', 200), 2, 1, now(), now(), now(), now() - g * interval '1 second'
+FROM generate_series(1, 50000) g`)
+	tx.MustExec("ANALYZE " + store.tasks)
+	tx.MustExec(`INSERT INTO ` + store.tasks + ` (id, task_type, payload, status, attempts, next_run_at, created_at, updated_at)
+SELECT gen_random_uuid(), 't', '', 0, 0, now(), now(), now() FROM generate_series(1, 1000)`)
+	for _, test := range []struct {
+		name, query, args, index string
+	}{
+		{"claim", store.claimSQL, "(8, 1, 11, 40000, '{t}')", "_due_idx"},
+		{"finish", store.finishSQL, "('" + uuid.NewString() + "', 1, 2, '', 0)", "_pkey"},
+		{"delete", store.deleteSQL, "('" + uuid.NewString() + "', 1)", "_pkey"},
+		{"cleanup", store.cleanupSQL, "(2, 45000000)", "_done_idx"},
+	} {
+		name := test.name + "_" + cfg.TableSuffix
+		tx.MustExec("PREPARE " + name + " AS " + test.query)
+		for _, mode := range []string{"auto", "force_generic_plan"} {
+			tx.MustExec("SET LOCAL plan_cache_mode = " + mode)
+			var lines []string
+			if err := tx.Select(&lines, "EXPLAIN EXECUTE "+name+test.args); err != nil {
+				t.Fatal(err)
+			}
+			plan := strings.Join(lines, "\n")
+			if !strings.Contains(plan, table+test.index) || strings.Contains(plan, "Seq Scan on "+table) {
+				t.Fatalf("%s %s: unexpected plan:\n%s", test.name, mode, plan)
+			}
+		}
+		tx.MustExec("DEALLOCATE " + name)
+	}
+}
+
 func TestPostgreSQLIntegrationIndexesAndSpaceReuse(t *testing.T) {
 	db := openTestDB(t)
 	suffix := uniqueSuffix(t, db)
 	ctx := context.Background()
 	cfg := fastConfig(suffix)
 	cfg.DisableWorker = true
+	cfg.CleanupBatchSize = 5000
 	c := mustNew(t, db, cfg, map[string]Handler{"t": func(context.Context, *Task) error { return nil }})
 	table := "compensator_" + suffix
-
-	explain := func(query string, args ...any) string {
-		tx := db.MustBegin()
-		defer tx.Rollback()
-		tx.MustExec("SET LOCAL enable_seqscan = off")
-		var lines []string
-		if err := tx.Select(&lines, "EXPLAIN "+query, args...); err != nil {
-			t.Fatal(err)
-		}
-		return strings.Join(lines, "\n")
-	}
-	if plan := explain(fmt.Sprintf("SELECT id FROM %s WHERE status < 2 AND next_run_at <= now() ORDER BY next_run_at LIMIT 10", table)); !strings.Contains(plan, table+"_due_idx") {
-		t.Fatalf("claim should use due index:\n%s", plan)
-	}
-	if plan := explain(fmt.Sprintf("SELECT id FROM %s WHERE status = 2 AND completed_at < now() LIMIT 10", table)); !strings.Contains(plan, table+"_done_idx") {
-		t.Fatalf("cleanup should use done index:\n%s", plan)
-	}
 
 	// 写入路径已在其它用例覆盖；这里在服务端生成成功记录，只验证删除后空间复用，
 	// 避免测试耗时受网络带宽影响。
@@ -707,7 +861,7 @@ FROM generate_series(1, 50000) g`, table))
 	}
 	purge := func() {
 		for {
-			n, err := c.store.cleanup(ctx, StatusSucceeded, 0, 5000)
+			n, err := c.store.cleanup(ctx, StatusSucceeded, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -734,6 +888,43 @@ FROM generate_series(1, 50000) g`, table))
 	}
 	if heap > before/10 {
 		t.Fatalf("heap still %d bytes after deleting all rows", heap)
+	}
+}
+
+// BenchmarkPostgreSQLAddBatchTx 在相同事务边界下比较逐条登记与批量登记。
+func BenchmarkPostgreSQLAddBatchTx(b *testing.B) {
+	for _, batch := range []bool{false, true} {
+		b.Run(fmt.Sprintf("batch=%t", batch), func(b *testing.B) {
+			db := openTestDB(b)
+			cfg := fastConfig(uniqueSuffix(b, db))
+			cfg.DisableWorker = true
+			c := mustNew(b, db, cfg, map[string]Handler{"t": func(context.Context, *Task) error { return nil }})
+			tasks := make([]Task, 10)
+			for i := range tasks {
+				tasks[i] = Task{Type: "t", Payload: `{"order_id":1}`}
+			}
+			ctx := context.Background()
+			for b.Loop() {
+				tx := db.MustBegin()
+				var err error
+				if batch {
+					_, err = c.AddBatchTx(ctx, tx, tasks)
+				} else {
+					for _, task := range tasks {
+						if _, err = c.AddTx(ctx, tx, task); err != nil {
+							break
+						}
+					}
+				}
+				if err != nil {
+					tx.Rollback()
+					b.Fatal(err)
+				}
+				if err = tx.Commit(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 
@@ -794,7 +985,7 @@ func BenchmarkPostgreSQLTransaction(b *testing.B) {
 }
 
 // BenchmarkPostgreSQLBackground 测量后台消费吞吐：预先在服务端生成一批到期的待执行任务，
-// 计时直到全部被节点领取、执行并落库为成功。每次迭代处理 20000 个任务，建议 -benchtime=1x。
+// 计时直到全部被节点领取、执行并按默认策略成功删除。每次迭代处理 20000 个任务，建议 -benchtime=1x。
 func BenchmarkPostgreSQLBackground(b *testing.B) {
 	const total = 20000
 	for _, nodes := range []int{1, 3} {
@@ -807,6 +998,7 @@ func BenchmarkPostgreSQLBackground(b *testing.B) {
 				for range b.N {
 					suffix := uniqueSuffix(b, db)
 					cfg := fastConfig(suffix)
+					cfg.DeleteOnSuccess = nil
 					cfg.WorkerCount = workers
 					instances := make([]*Compensator, nodes)
 					for i := range instances {
@@ -819,7 +1011,7 @@ SELECT gen_random_uuid(), 't', '{"order_id":1}', 0, 0, now(), now(), now() FROM 
 					for _, c := range instances {
 						c.notify()
 					}
-					for countRows(b, db, suffix, "status = 2") < total {
+					for countRows(b, db, suffix, "true") > 0 {
 						time.Sleep(20 * time.Millisecond)
 					}
 					elapsed += time.Since(start)
@@ -845,6 +1037,7 @@ func BenchmarkPostgreSQLEndToEnd(b *testing.B) {
 			b.Run(fmt.Sprintf("handler=%v/workers=%d", work, workers), func(b *testing.B) {
 				db := openTestDB(b)
 				cfg := fastConfig(uniqueSuffix(b, db))
+				cfg.DeleteOnSuccess = nil
 				cfg.WorkerCount = workers
 				cfg.ScanInterval = time.Second
 				var e2e endToEnd
