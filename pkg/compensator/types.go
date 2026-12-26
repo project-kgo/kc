@@ -29,6 +29,8 @@ var (
 	ErrLeaseLost        = errors.New("compensator: lease lost")
 	ErrHandlerPanic     = errors.New("compensator: handler panic")
 	ErrNoHandler        = errors.New("compensator: handler not registered")
+	// ErrCommitUnknown 表示提交未得到数据库的明确答复，事务可能已提交，也可能已回滚。
+	ErrCommitUnknown = errors.New("compensator: commit outcome unknown")
 )
 
 // Status 是任务的持久化状态。

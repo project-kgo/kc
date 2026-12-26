@@ -38,9 +38,11 @@ err = comp.Transaction(ctx, func(tx *compensator.Tx) error {
     return err
 })
 if err != nil {
-    return err // 业务或登记失败会回滚，提交报错时应按业务幂等键核实结果。
+    return err // 除 ErrCommitUnknown 外，没有任何业务数据或任务生效
 }
 ```
+
+提交时连接断开或超时，返回的错误满足 `errors.Is(err, compensator.ErrCommitUnknown)`：事务可能已提交，也可能已回滚。此时不要直接执行退款等反向操作，应按业务唯一键核实。数据库明确拒绝提交（如延迟约束冲突）时不会返回该错误。
 
 `Payload` 是 sonic 编码的 JSON 字符串：`NewTask` 用 `sonic.MarshalString` 编码，`Task.Decode` 用 `sonic.UnmarshalString` 解码。已编码的字符串可直接赋值 `Task{Type: "...", Payload: s}`。库中以 `TEXT` 原样保存，不做 JSON 校验或规范化。类型和原始载荷必须是合法 UTF-8，不能包含 NUL。回调错误中的非法字节和 NUL 会被替换，入库前按 UTF-8 边界截断至 2,048 字节。
 

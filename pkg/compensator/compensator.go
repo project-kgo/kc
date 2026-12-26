@@ -2,6 +2,8 @@ package compensator
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -13,6 +15,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jmoiron/sqlx"
 	"github.com/project-kgo/kc/pkg/resource"
 )
@@ -278,7 +282,8 @@ func (t *Tx) close() ([]Task, error) {
 // 的任务时唤醒本节点扫描；没有空闲 worker 时由后续扫描领取。
 // 登记的任务可设置 Task.RunAt 指定首次执行时间，未到期前不会被领取。
 //
-// 业务或登记失败时事务回滚。提交报错时结果可能未知，重试前应按业务幂等键核对。
+// 返回 ErrCommitUnknown 时业务数据和任务可能已经生效，不能当作失败直接执行反向操作；
+// 其他 error 表示业务失败、登记失败或提交失败，此时没有任何任务生效。
 func (c *Compensator) Transaction(ctx context.Context, fn func(tx *Tx) error) error {
 	done, err := c.begin(ctx)
 	if err != nil {
@@ -308,8 +313,14 @@ func (c *Compensator) Transaction(ctx context.Context, fn func(tx *Tx) error) er
 			return fmt.Errorf("compensator: insert tasks: %w", err)
 		}
 	}
+	if err = ctx.Err(); err != nil {
+		return fmt.Errorf("compensator: commit transaction: %w", err)
+	}
 	if err = sqlTx.Commit(); err != nil {
-		return fmt.Errorf("compensator: commit transaction (outcome may be uncertain): %w", err)
+		if commitRejected(err) {
+			return fmt.Errorf("compensator: commit transaction: %w", err)
+		}
+		return fmt.Errorf("%w: %w", ErrCommitUnknown, err)
 	}
 	if len(tasks) > 0 && !c.config.DisableWorker {
 		// 本机时间只用于跳过纯远期任务的空唤醒，是否到期仍由数据库判断。
@@ -322,6 +333,24 @@ func (c *Compensator) Transaction(ctx context.Context, fn func(tx *Tx) error) er
 		}
 	}
 	return nil
+}
+
+// commitRejected 判断提交错误是否足以证明事务没有生效；无法证明时返回 false。
+func commitRejected(err error) bool {
+	if errors.Is(err, pgx.ErrTxCommitRollback) || errors.Is(err, sql.ErrTxDone) || pgconn.SafeToRetry(err) {
+		return true
+	}
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	if !ok {
+		return false
+	}
+	severity := pgErr.SeverityUnlocalized
+	if severity == "" {
+		severity = pgErr.Severity
+	}
+	// 只有 ERROR 说明会话仍在并已回滚；FATAL、PANIC 可能发生在提交落盘之后。
+	// 08 类是连接异常，PgBouncer 与数据库断连时也返回该类错误；40003 是语句完成情况未知。
+	return severity == "ERROR" && !strings.HasPrefix(pgErr.Code, "08") && pgErr.Code != "40003"
 }
 
 // AddTx 把任务写入调用方已有的事务并返回任务 ID。提交后任务由任一节点周期扫描领取。
